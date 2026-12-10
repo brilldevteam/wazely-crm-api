@@ -368,7 +368,7 @@ export const getPermissions = async (req, res) => {
             }
 
             grouped[moduleName].submodules.push({
-                name: action,
+                name: ['reply_all.conversations', 'transfer_any.conversations'].includes(p.slug) ? p.name : action,
                 slug: p.slug,
                 description: p.description || `Permission to ${action} ${moduleName}`
             });

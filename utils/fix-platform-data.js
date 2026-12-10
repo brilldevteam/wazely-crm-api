@@ -36,6 +36,42 @@ export const ensureSupervisorLivePermission = async () => {
   return permission;
 };
 
+export const ensureSupervisorConversationPermissions = async () => {
+  const definitions = [
+    {
+      slug: 'reply_all.conversations',
+      name: 'Reply to all conversations',
+      description: 'Reply to open conversations assigned to another agent or currently unassigned'
+    },
+    {
+      slug: 'transfer_any.conversations',
+      name: 'Reassign any conversation',
+      description: 'Transfer conversations assigned to another agent to an agent or department'
+    }
+  ];
+  const permissions = [];
+  for (const definition of definitions) {
+    permissions.push(await Permission.findOneAndUpdate(
+      { slug: definition.slug },
+      { $set: definition },
+      { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
+    ));
+  }
+
+  const roles = await Role.find({ name: { $in: ['user', 'admin', 'super_admin'] }, deleted_at: null }).select('_id').lean();
+  if (roles.length) {
+    await RolePermission.bulkWrite(roles.flatMap((role) => permissions.map((permission) => ({
+      updateOne: {
+        filter: { role_id: role._id, permission_id: permission._id },
+        update: { $setOnInsert: { role_id: role._id, permission_id: permission._id } },
+        upsert: true
+      }
+    }))));
+  }
+
+  return permissions;
+};
+
 export async function fixPlatformData() {
   try {
     console.log('Starting platform data fix...');
@@ -65,6 +101,7 @@ export async function fixPlatformData() {
     }
 
     await ensureSupervisorLivePermission();
+    await ensureSupervisorConversationPermissions();
 
     console.log('Platform data fix completed.');
   } catch (error) {

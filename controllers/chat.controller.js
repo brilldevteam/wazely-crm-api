@@ -5,6 +5,7 @@ import { autoAssignChat, assignChatToSpecificAgent, emitChatAssigned, processAss
 import { isUserOnline } from '../utils/agent-presence.js';
 import { isInsideShift } from '../utils/agent-shift.js';
 import { getCustomerPrivacy, sanitizeConversationList } from '../utils/customer-privacy.js';
+import { hasEffectivePermission } from '../utils/effective-permission.js';
 
 // Hands out waiting chats in the background (an agent's slot may have freed up).
 const handOutWaitingChats = (ownerId) => {
@@ -850,7 +851,10 @@ export const transferConversation = async (req, res) => {
 
     const currentAssignment = await ChatAssignment.findOne(keys.chatMatch).sort({ updated_at: -1 });
     const previousAgentId = currentAssignment?.agent_id || null;
-    if (req.user.role === 'agent' && String(currentAssignment?.agent_id || '') !== String(req.user.id)) {
+    const canTransferAnyConversation = req.user.role === 'agent'
+      ? await hasEffectivePermission(req.user, 'transfer_any.conversations')
+      : true;
+    if (req.user.role === 'agent' && !canTransferAnyConversation && String(currentAssignment?.agent_id || '') !== String(req.user.id)) {
       return res.status(403).json({ success: false, message: 'You can only transfer conversations assigned to you' });
     }
 

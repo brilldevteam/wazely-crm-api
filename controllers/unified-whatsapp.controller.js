@@ -23,6 +23,7 @@ import {
   sanitizeMessageLogs,
   sanitizeMessages
 } from '../utils/customer-privacy.js';
+import { hasEffectivePermission } from '../utils/effective-permission.js';
 
 const processedAuthCodes = new Set();
 
@@ -77,6 +78,14 @@ const getWorkspacePhoneNumber = async (ownerId, whatsappPhoneNumberId) => {
   if (!mongoose.Types.ObjectId.isValid(whatsappPhoneNumberId)) return null;
   return WhatsappPhoneNumber.findOne({ _id: whatsappPhoneNumberId, user_id: ownerId, deleted_at: null })
     .populate('waba_id').lean();
+};
+
+export const getAgentConversationReplyPhone = async ({ user, ownerId, contact, whatsappPhoneNumberId }) => {
+  if (!user || user.role !== 'agent' || !contact || contact.chat_status === 'resolved') return null;
+  const canReplyToAll = await hasEffectivePermission(user, 'reply_all.conversations');
+  return canReplyToAll
+    ? getWorkspacePhoneNumber(ownerId, whatsappPhoneNumberId)
+    : getAgentAllowedPhoneNumber(user.id, getWhatsAppIdentifier(contact), whatsappPhoneNumberId);
 };
 
 const agentOwnsContact = async (agentId, contact, whatsappPhoneNumberId = null) => {
@@ -1291,11 +1300,23 @@ export const sendMessage = async (req, res) => {
 
     let whatsappPhoneNumber = null;
     if (req.user.role === 'agent') {
-      const contact = await Contact.findById(contactId);
+      const contact = await Contact.findOne({
+        _id: contactId,
+        deleted_at: null,
+        $or: [{ user_id: userId }, { created_by: userId }]
+      });
       if (!contact) {
         return res.status(404).json({ success: false, error: 'Contact not found' });
       }
-      const allowed = await getAgentAllowedPhoneNumber(req.user.id, getWhatsAppIdentifier(contact), whatsappPhoneNumberId);
+      if (contact.chat_status === 'resolved') {
+        return res.status(403).json({ success: false, error: 'Reopen this conversation before replying' });
+      }
+      const allowed = await getAgentConversationReplyPhone({
+        user: req.user,
+        ownerId: userId,
+        contact,
+        whatsappPhoneNumberId
+      });
       if (!allowed) {
         return res.status(403).json({
           success: false,
@@ -2150,6 +2171,12 @@ export const getMessages = async (req, res) => {
     const isAssignedToCurrentAgent = req.user.role === 'agent'
       ? Boolean(await getAgentAllowedPhoneNumber(req.user.id, getWhatsAppIdentifier(contact), resolvedWhatsappPhoneNumberId))
       : true;
+    const canReplyToAll = req.user.role === 'agent'
+      ? await hasEffectivePermission(req.user, 'reply_all.conversations')
+      : true;
+    const canTransferAnyConversation = req.user.role === 'agent'
+      ? await hasEffectivePermission(req.user, 'transfer_any.conversations')
+      : true;
 
     const providerType = provider || null;
     const connectionId = connection_id || null;
@@ -2277,7 +2304,8 @@ export const getMessages = async (req, res) => {
       success: true,
       messages: sanitizeMessages(Object.values(groupedMessages), contact._id, privacy.hideCustomerIdentity),
       conversation_access: {
-        can_reply: req.user.role !== 'agent' || isAssignedToCurrentAgent,
+        can_reply: contact.chat_status !== 'resolved' && (req.user.role !== 'agent' || isAssignedToCurrentAgent || canReplyToAll),
+        can_transfer: req.user.role !== 'agent' || isAssignedToCurrentAgent || canTransferAnyConversation,
         is_assigned_to_me: isAssignedToCurrentAgent
       },
       pagination

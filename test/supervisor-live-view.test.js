@@ -17,9 +17,11 @@ test('supervisor live view is tenant-safe, identifies attention states, and supp
     const contact = await Contact.create({ name: 'Needs reply', phone_number: '4001', source: 'whatsapp', user_id: owner._id, created_by: owner._id });
     const otherContact = await Contact.create({ name: 'Private customer', phone_number: '9001', source: 'whatsapp', user_id: otherOwner._id, created_by: otherOwner._id });
     await ChatAssignment.create({ sender_number: '4001', receiver_number: 'business', agent_id: agent._id, assigned_by: owner._id, whatsapp_phone_number_id: 'phone' });
+    const recentInbound = new Date(Date.now() - (2 * 60 * 60 * 1000));
+    const recentForeignInbound = new Date(Date.now() - (60 * 60 * 1000));
     await Message.create([
-      { user_id: owner._id, contact_id: contact._id, direction: 'inbound', content: 'Please help', read_status: 'unread', is_seen: false, created_at: new Date('2026-11-29T08:00:00Z') },
-      { user_id: otherOwner._id, contact_id: otherContact._id, direction: 'inbound', content: 'Private', created_at: new Date('2026-11-29T09:00:00Z') }
+      { user_id: owner._id, contact_id: contact._id, direction: 'inbound', content: 'Please help', read_status: 'unread', is_seen: false, created_at: recentInbound },
+      { user_id: otherOwner._id, contact_id: otherContact._id, direction: 'inbound', content: 'Private', created_at: recentForeignInbound }
     ]);
 
     const res = response();

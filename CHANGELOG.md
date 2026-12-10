@@ -1,5 +1,11 @@
 # Changelog
 
+## Supervisor conversation controls - 2026-12-10
+
+- Add separate team permissions for replying to open conversations across assignments and for reassigning conversations owned by other agents.
+- Enforce supervisor reply and transfer authority on the server while keeping regular-agent ownership and cross-workspace protections unchanged.
+- Keep resolved conversations read-only until reopened and continue recording the actual supervisor who sends or transfers a conversation.
+
 ## Live customer privacy - 2026-12-02
 
 - Deliver live conversation events separately to each connected user so agents using Hide Phone Number receive safe customer aliases while owners and unmasked agents retain full details.
