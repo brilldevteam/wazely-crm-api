@@ -1285,7 +1285,14 @@ export default class BusinessAPIProvider extends BaseProvider {
               $match: {
                 $expr: {
                   $and: [
-                    { $eq: ["$phone_number", "$$contactNum"] },
+                    // A sender who hides their number arrives as a username / BSUID.
+                    {
+                      $or: [
+                        { $eq: ["$phone_number", "$$contactNum"] },
+                        { $eq: ["$whatsapp_username", "$$contactNum"] },
+                        { $eq: ["$whatsapp_bsuid", "$$contactNum"] }
+                      ]
+                    },
                     { $eq: ["$created_by", new mongoose.Types.ObjectId(userId)] },
                     { $eq: ["$deleted_at", null] }
                   ]

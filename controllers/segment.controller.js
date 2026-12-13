@@ -222,6 +222,12 @@ export const addContactsToSegment = async (req, res) => {
       });
     }
 
+    // The segment must belong to this workspace owner.
+    const ownSegment = await Segment.exists({ _id: segmentId, user_id: userId, deleted_at: null });
+    if (!ownSegment) {
+      return res.status(404).json({ success: false, message: 'Segment not found' });
+    }
+
     const processedCount = await segmentService.addContactsToSegment(segmentId, contactIds, userId);
 
     return res.status(200).json({
@@ -257,6 +263,12 @@ export const removeContactsFromSegment = async (req, res) => {
         success: false,
         message: 'contactIds array is required and must not be empty'
       });
+    }
+
+    // The segment must belong to this workspace owner.
+    const ownSegment = await Segment.exists({ _id: segmentId, user_id: userId, deleted_at: null });
+    if (!ownSegment) {
+      return res.status(404).json({ success: false, message: 'Segment not found' });
     }
 
     const deletedCount = await segmentService.removeContactsFromSegment(segmentId, contactIds, userId);

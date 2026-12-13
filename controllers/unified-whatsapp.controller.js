@@ -2,7 +2,7 @@ import unifiedWhatsAppService, { PROVIDER_TYPES } from '../services/whatsapp/uni
 import businessApiProvider from '../services/whatsapp/providers/business-api.provider.js';
 import { syncWabaAndPhoneStatus } from '../services/whatsapp-status-monitor.service.js';
 import { getWhatsAppTypeFromMime } from '../utils/uploadMediaToWhatsapp.js';
-import { Message, ContactTag, ChatNote, WhatsappWaba, WhatsappPhoneNumber, Contact, Tag, ChatAssignment, User, Role, TelegramConnection, InstagramConnection, FacebookConnection, TwitterConnection, FacebookPage, Template, Submission } from '../models/index.js';
+import { Message, ContactTag, ChatNote, WhatsappWaba, WhatsappPhoneNumber, Contact, Tag, ChatAssignment, User, Role, TelegramConnection, InstagramConnection, FacebookConnection, TwitterConnection, FacebookPage, Template, Submission, Segment } from '../models/index.js';
 import { uploadSingle } from '../utils/upload.js';
 import { Setting } from '../models/index.js';
 const WHATSAPP_JID_SUFFIX = '@s.whatsapp.net';
@@ -24,6 +24,8 @@ import {
   sanitizeMessages
 } from '../utils/customer-privacy.js';
 import { hasEffectivePermission } from '../utils/effective-permission.js';
+import { getContactTitle, getRealPhone } from '../utils/contact-identity.js';
+import { getChatIdentifier } from '../utils/chat-identifier.js';
 
 const processedAuthCodes = new Set();
 
@@ -129,8 +131,15 @@ export const attachConversationAssignments = async ({ ownerId, currentUserId, ch
     const number = item.sender_number === businessNumber ? item.receiver_number : item.sender_number;
     if (number && !byNumber.has(String(number))) byNumber.set(String(number), item);
   });
+  // A chat whose number is hidden is assigned under the hidden id, which the list itself never shows.
+  const contactIds = chats.map((chat) => chat.contact?.id).filter((id) => mongoose.Types.ObjectId.isValid(id));
+  const contacts = contactIds.length
+    ? await Contact.find({ _id: { $in: contactIds } })
+      .select('phone_number whatsapp_lid metadata.whatsapp_lid whatsapp_username whatsapp_bsuid facebook_page_scoped_id instagram_scoped_id telegram_chat_id twitter_user_id').lean()
+    : [];
+  const identifierById = new Map(contacts.map((contact) => [String(contact._id), getAssignmentIdentifier(contact)]));
   return chats.map((chat) => {
-    const key = chat.contact?.phone_number || chat.contact?.number;
+    const key = identifierById.get(String(chat.contact?.id)) || chat.contact?.phone_number || chat.contact?.number;
     const latestItem = key ? byNumber.get(String(key)) : null;
     const item = latestItem && (chat.contact?.chat_status === 'resolved' || latestItem.is_solved !== true) ? latestItem : null;
     const agent = item?.agent_id;
@@ -148,8 +157,13 @@ export const attachConversationAssignments = async ({ ownerId, currentUserId, ch
 };
 
 // QR (Baileys) contacts can be known only by their WhatsApp LID, with no phone_number.
+// A sender who hides their number is stored by LID (QR) or username / BSUID (Cloud API).
 const getWhatsAppIdentifier = (contact) =>
-  contact?.phone_number || contact?.whatsapp_lid || contact?.metadata?.whatsapp_lid || null;
+  contact?.phone_number || contact?.whatsapp_lid || contact?.metadata?.whatsapp_lid ||
+  contact?.whatsapp_username || contact?.whatsapp_bsuid || null;
+
+// The id a chat's assignment is stored under, on any channel.
+const getAssignmentIdentifier = (contact) => getChatIdentifier(contact) || getWhatsAppIdentifier(contact);
 
 const isAlreadyRegisteredError = (error) => {
   const metaError = error?.response?.data?.error;
@@ -202,9 +216,14 @@ const groupMessagesByDateAndSender = (messages, replyMessagesMap = {}, reactions
         idStr === String(contact.telegram_chat_id) ||
         idStr === String(contact.facebook_page_scoped_id) ||
         idStr === String(contact.instagram_scoped_id) ||
-        idStr === String(contact._id)
+        idStr === String(contact._id) ||
+        // WhatsApp hidden ids: LID (QR), username / BSUID (Cloud API)
+        idStr === String(contact.whatsapp_lid) ||
+        idStr === String(contact.metadata?.whatsapp_lid) ||
+        idStr === String(contact.whatsapp_username) ||
+        idStr === String(contact.whatsapp_bsuid)
       ) {
-        return contact.name || contact.phone_number || idStr;
+        return ['whatsapp', 'baileys'].includes(contact.source || 'whatsapp') ? getContactTitle(contact) : (contact.name || idStr);
       }
     }
     if (connection) {
@@ -1488,9 +1507,15 @@ export const getContactProfile = async (req, res) => {
       });
     }
 
-    const contact = await Contact.findById(contactId)
-      .populate('assigned_call_agent_id', 'name')
-      .populate('assigned_chatbot', 'name');
+    // Only contacts of the caller's own workspace owner; another tenant's id is "not found".
+    const contact = mongoose.Types.ObjectId.isValid(contactId)
+      ? await Contact.findOne({
+        _id: contactId,
+        $or: [{ user_id: userId }, { created_by: userId }]
+      })
+        .populate('assigned_call_agent_id', 'name')
+        .populate('assigned_chatbot', 'name')
+      : null;
     if (!contact) {
       return res.status(404).json({
         success: false,
@@ -1718,21 +1743,18 @@ export const getContactProfile = async (req, res) => {
       }
     }
 
-    let displayName = contact.name || contact.phone_number || contact.telegram_chat_id || contact.instagram_scoped_id || contact.facebook_page_scoped_id || "";
-    if (contact.source === 'whatsapp' || contact.source === 'baileys') {
-      if (!contact.name || contact.name.trim() === "" || contact.name.trim() === contact.phone_number) {
-        displayName = contact.phone_number;
-      } else {
-        displayName = contact.name;
-      }
-    }
+    const isWhatsAppContact = ['whatsapp', 'baileys'].includes(contact.source || 'whatsapp');
+    const displayName = isWhatsAppContact
+      ? getContactTitle(contact)
+      : contact.name || contact.telegram_chat_id || contact.instagram_scoped_id || contact.facebook_page_scoped_id || "";
 
     const profilePayload = {
       success: true,
       contact: {
         _id: contact._id.toString(),
-        name: contact.name,
-        phone_number: displayName,
+        name: displayName,
+        // Only a real number; null while WhatsApp hides it.
+        phone_number: isWhatsAppContact ? getRealPhone(contact) : (contact.phone_number || null),
         whatsapp_username: contact.whatsapp_username || null,
         whatsapp_bsuid: contact.whatsapp_bsuid || null,
         email: contact.email,
@@ -1750,7 +1772,12 @@ export const getContactProfile = async (req, res) => {
       media: mediaByWeeks,
       assigned_agent: assignedAgentId,
       assigned_call_agent: contact.assigned_call_agent_id,
-      assigned_chatbot: contact.assigned_chatbot
+      assigned_chatbot: contact.assigned_chatbot,
+      // Segments of this workspace owner that the contact belongs to.
+      segments: contact.segments?.length
+        ? await Segment.find({ _id: { $in: contact.segments }, user_id: userId, deleted_at: null })
+          .select('_id name').sort({ name: 1 }).lean()
+        : []
     };
     return res.json(sanitizeContactProfile(profilePayload, contact._id, privacy.hideCustomerIdentity));
   } catch (error) {
@@ -2579,7 +2606,8 @@ export const getRecentChats = async (req, res) => {
       start_date: startDateParam,
       end_date: endDateParam,
       is_assigned: isAssignedParam,
-      agent_id: agentIdParam
+      agent_id: agentIdParam,
+      segment_id: segmentIdParam
     } = req.query;
 
     if (whatsappPhoneNumberId === 'null' || whatsappPhoneNumberId === 'undefined' || !whatsappPhoneNumberId) {
@@ -2790,23 +2818,17 @@ export const getRecentChats = async (req, res) => {
         const contactIdStr = chat.contact._id.toString();
         const number = chat.contact.phone_number || chat.contact.telegram_chat_id || chat.contact.facebook_page_scoped_id || chat.contact.instagram_scoped_id || chat._id.toString();
 
-        let displayName = number;
-        if (chat.contact.source === 'whatsapp' || chat.contact.source === 'baileys') {
-          if (chat.contact.name && chat.contact.name.trim() !== "" && chat.contact.name.trim() !== chat.contact.phone_number) {
-            displayName = chat.contact.name;
-          } else {
-            displayName = chat.contact.phone_number;
-          }
-        } else {
-          displayName = chat.contact.name || number;
-        }
+        const isWhatsApp = chat.contact.source === 'whatsapp' || chat.contact.source === 'baileys';
+        // WhatsApp: only a real phone number is shown, never a hidden id (LID) or record id.
+        const realPhone = getRealPhone(chat.contact);
+        const displayName = isWhatsApp ? getContactTitle(chat.contact) : (chat.contact.name || number);
 
         return {
           contact: {
             id: contactIdStr,
             number: displayName,
-            name: chat.contact.name || number,
-            phone_number: number,
+            name: displayName,
+            phone_number: isWhatsApp ? realPhone : number,
             avatar: chat.contact.avatar || null,
             chat_status: chat.contact.chat_status || 'open',
             source: chat.contact.source || 'whatsapp'
@@ -2968,6 +2990,15 @@ export const getRecentChats = async (req, res) => {
         filteredChats = filteredChats.filter(chat => contactIdsWithNotes.has(chat.contact?.id));
       }
 
+      // Segment filter: only contacts in the chosen segment.
+      if (segmentIdParam && mongoose.Types.ObjectId.isValid(String(segmentIdParam))) {
+        const contactIdsInSegment = await Contact.distinct('_id', {
+          _id: { $in: filteredChats.map(c => c.contact?.id).filter(Boolean) },
+          segments: new mongoose.Types.ObjectId(String(segmentIdParam))
+        }).then(ids => new Set(ids.map(id => id.toString())));
+        filteredChats = filteredChats.filter(chat => contactIdsInSegment.has(chat.contact?.id));
+      }
+
       if (filterLastMessageRead !== null) {
         const contactsWithUnread = await Message.distinct('contact_id', {
           direction: 'inbound',
@@ -3122,7 +3153,7 @@ export const getRecentChats = async (req, res) => {
       created_by: contactsOwnerId,
       deleted_at: null
     })
-      .select('_id phone_number name tags is_pinned is_snoozed chat_status')
+      .select('_id phone_number name tags is_pinned is_snoozed chat_status whatsapp_lid metadata.whatsapp_lid whatsapp_username whatsapp_bsuid')
       .populate('tags', 'label color')
       .lean();
 
@@ -3130,6 +3161,9 @@ export const getRecentChats = async (req, res) => {
       acc[contact.phone_number] = {
         id: contact._id.toString(),
         name: contact.name,
+        title: getContactTitle(contact),
+        identifier: getAssignmentIdentifier(contact),
+        phone_number: getRealPhone(contact),
         chat_status: contact.chat_status || 'open',
         is_pinned: contact.is_pinned === true,
         is_snoozed: contact.is_snoozed === true
@@ -3143,6 +3177,9 @@ export const getRecentChats = async (req, res) => {
       acc[contact._id.toString()] = {
         id: contact._id.toString(),
         name: contact.name,
+        title: getContactTitle(contact),
+        identifier: getAssignmentIdentifier(contact),
+        phone_number: getRealPhone(contact),
         chat_status: contact.chat_status || 'open',
         is_pinned: contact.is_pinned === true,
         is_snoozed: contact.is_snoozed === true
@@ -3248,10 +3285,9 @@ export const getRecentChats = async (req, res) => {
         const isSnoozed = !!contactInfo.is_snoozed;
         const contactId = contactInfo.id;
 
-        let displayName = chat.contact.number;
-        if (contactInfo.name && contactInfo.name.trim() !== "" && contactInfo.name.trim() !== chat.contact.number) {
-          displayName = contactInfo.name;
-        }
+        // Never show WhatsApp's hidden id (LID / username id) as the number.
+        const realPhone = contactInfo.phone_number || null;
+        const displayName = contactInfo.title || realPhone || 'WhatsApp user';
 
         return {
           ...chat,
@@ -3261,8 +3297,8 @@ export const getRecentChats = async (req, res) => {
             ...chat.contact,
             id: contactId,
             number: displayName,
-            name: contactInfo.name,
-            phone_number: chat.contact.number,
+            name: displayName,
+            phone_number: realPhone,
             is_pinned: isPinned,
             is_snoozed: isSnoozed,
             chat_status: contactInfo.chat_status || 'open',
@@ -3283,10 +3319,9 @@ export const getRecentChats = async (req, res) => {
         const isSnoozed = !!contactInfo.is_snoozed;
         const contactId = contactInfo.id;
 
-        let displayName = chat.contact.number;
-        if (contactInfo.name && contactInfo.name.trim() !== "" && contactInfo.name.trim() !== chat.contact.number) {
-          displayName = contactInfo.name;
-        }
+        // Never show WhatsApp's hidden id (LID / username id) as the number.
+        const realPhone = contactInfo.phone_number || null;
+        const displayName = contactInfo.title || realPhone || 'WhatsApp user';
 
         return {
           ...chat,
@@ -3296,8 +3331,8 @@ export const getRecentChats = async (req, res) => {
             ...chat.contact,
             id: contactId,
             number: displayName,
-            name: contactInfo.name,
-            phone_number: chat.contact.number,
+            name: displayName,
+            phone_number: realPhone,
             is_pinned: isPinned,
             is_snoozed: isSnoozed,
             chat_status: contactInfo.chat_status || 'open',
@@ -3348,6 +3383,15 @@ export const getRecentChats = async (req, res) => {
         .distinct('contact_id')
         .then(ids => new Set(ids.map(id => id.toString())));
       filteredChats = filteredChats.filter(chat => contactIdsWithNotes.has(chat.contact?.id));
+    }
+
+    // Segment filter: only contacts in the chosen segment.
+    if (segmentIdParam && mongoose.Types.ObjectId.isValid(String(segmentIdParam))) {
+      const contactIdsInSegment = await Contact.distinct('_id', {
+        _id: { $in: filteredChats.map(c => c.contact?.id).filter(Boolean) },
+        segments: new mongoose.Types.ObjectId(String(segmentIdParam))
+      }).then(ids => new Set(ids.map(id => id.toString())));
+      filteredChats = filteredChats.filter(chat => contactIdsInSegment.has(chat.contact?.id));
     }
 
     if (filterLastMessageRead !== null) {
@@ -3405,6 +3449,9 @@ export const getRecentChats = async (req, res) => {
     }
 
     if (isAssignedFilter !== null || agentIdFilter) {
+      // Assignments of a chat whose number is hidden are stored under the hidden id.
+      const chatIdentifierOf = (chat) =>
+        contactByIdMap[String(chat.contact.id)]?.identifier || chat.contact.phone_number || chat.contact.number;
       const assignmentQuery = {
         whatsapp_phone_number_id: resolvedWhatsappPhoneNumberId,
         $or: [{ status: 'assigned' }, { status: { $exists: false } }]
@@ -3422,7 +3469,7 @@ export const getRecentChats = async (req, res) => {
       });
 
       if (agentIdFilter || isAssignedFilter === true) {
-        filteredChats = filteredChats.filter(chat => relevantNumbers.has(chat.contact.phone_number || chat.contact.number));
+        filteredChats = filteredChats.filter(chat => relevantNumbers.has(chatIdentifierOf(chat)));
       } else if (isAssignedFilter === false) {
         const allAssignedNumbers = await ChatAssignment.find({
           whatsapp_phone_number_id: resolvedWhatsappPhoneNumberId,
@@ -3435,7 +3482,7 @@ export const getRecentChats = async (req, res) => {
           });
           return set;
         });
-        filteredChats = filteredChats.filter(chat => !allAssignedNumbers.has(chat.contact.phone_number || chat.contact.number));
+        filteredChats = filteredChats.filter(chat => !allAssignedNumbers.has(chatIdentifierOf(chat)));
       }
     }
 

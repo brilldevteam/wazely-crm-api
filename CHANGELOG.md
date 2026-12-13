@@ -1,5 +1,14 @@
 # Changelog
 
+## Customer numbers and segments in chat - 2026-12-12
+
+- Show a stranger's real phone number in QR (WhatsApp Web) chats when WhatsApp shares it, and replace the temporary "WA User" name with the number in the chat list, messages and contact profile once it is learned.
+- Never show WhatsApp's hidden sender ID as a name or phone number, including for contacts saved that way earlier.
+- Join the two contacts created when the same person was first seen by hidden ID and later by phone number, within the same workspace only. Messages, notes, tags, segments, assignments, bookings, orders and other linked records move to the contact with the phone number, and the duplicate is soft-deleted. This starts when WhatsApp confirms that both belong to the same person and cannot be undone automatically: back up the database before deploying.
+- Keep a chat with its assigned agent when its number is learned, and recognise the assigned agent on chats whose number is still hidden.
+- Return a contact's segments with the contact profile, filter the chat list by segment, and only allow segments of the same account to be changed.
+- Return "not found" when a contact profile of another account is requested.
+
 ## Supervisor conversation controls - 2026-12-10
 
 - Add separate team permissions for replying to open conversations across assignments and for reassigning conversations owned by other agents.

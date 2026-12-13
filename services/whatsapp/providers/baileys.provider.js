@@ -22,6 +22,8 @@ import os from 'os';
 import { WhatsappWaba, Message, Contact, WhatsappPhoneNumber, WabaConfiguration, Template, Submission, EcommerceProduct, ChatAssignment } from '../../../models/index.js';
 import pino from 'pino';
 import automationEngine from '../../../utils/automation-engine.js';
+import { getMergedContact, linkHiddenContact, pickBestContact } from '../contact-merge.service.js';
+import { isPlaceholderName } from '../../../utils/contact-identity.js';
 import { updateWhatsAppStatus } from '../../../utils/message-status.service.js';
 import {
     isWithinWorkingHours,
@@ -85,7 +87,52 @@ export default class BaileysProvider extends BaseProvider {
         this.sockets = new Map();
         this.initializing = new Map();
         this.retryMessageCache = new Map();
+        // Per connection: WhatsApp hidden user id (LID) -> real phone number.
+        this.lidPhoneCache = new Map();
         this.io = null;
+    }
+
+    // Remember a LID -> phone pair. Returns true when the pair is new.
+    rememberLidPhone(wabaId, lidJid, phoneJid) {
+        if (typeof lidJid !== 'string' || typeof phoneJid !== 'string') return false;
+        if (!lidJid.endsWith('@lid') || !phoneJid.endsWith('@s.whatsapp.net')) return false;
+        const lid = lidJid.split('@')[0].split(':')[0];
+        const phone = phoneJid.split('@')[0].split(':')[0];
+        if (!/^\d+$/.test(lid) || !/^\d+$/.test(phone)) return false;
+        const key = wabaId.toString();
+        if (!this.lidPhoneCache.has(key)) this.lidPhoneCache.set(key, new Map());
+        const map = this.lidPhoneCache.get(key);
+        if (map.get(lid) === phone) return false;
+        map.set(lid, phone);
+        return true;
+    }
+
+    getCachedPhoneForLid(wabaId, lidJid) {
+        if (typeof lidJid !== 'string') return null;
+        const lid = lidJid.split('@')[0].split(':')[0];
+        return this.lidPhoneCache.get(wabaId.toString())?.get(lid) || null;
+    }
+
+    // A stranger's chat was saved under the hidden LID before the real number
+    // was known. Put the real number on the contact, its messages and its
+    // assignment, and join a second contact of the same person.
+    async linkLidToPhone(userId, wabaId, lid, phone) {
+        try {
+            const waba = await WhatsappWaba.findById(wabaId).select('workspace_id').lean();
+            return await linkHiddenContact({ ownerId: userId, workspaceId: waba?.workspace_id || null, wabaId, lid, phone });
+        } catch (err) {
+            // The message itself must still be saved; the next one tries again.
+            console.error('[Baileys] Could not link LID to phone number:', err.message);
+            return null;
+        }
+    }
+
+    // Learn a LID -> phone pair and, when it is new, fix the stored chat.
+    learnLidPhone(userId, wabaId, lidJid, phoneJid) {
+        if (this.rememberLidPhone(wabaId, lidJid, phoneJid)) {
+            const lid = lidJid.split('@')[0].split(':')[0];
+            void this.linkLidToPhone(userId, wabaId, lid, this.getCachedPhoneForLid(wabaId, lidJid));
+        }
     }
 
     getRetryMessageKey(wabaId, key) {
@@ -199,6 +246,20 @@ export default class BaileysProvider extends BaseProvider {
             });
 
             this.sockets.set(wabaId.toString(), sock);
+
+            // This Baileys build drops the real number WhatsApp sends with a
+            // LID message (stanza attribute sender_pn / participant_pn), so read
+            // it from the raw stanza. Runs before the message is decrypted.
+            sock.ws.on('CB:message', (node) => {
+                const attrs = node?.attrs || {};
+                this.rememberLidPhone(wabaId, attrs.from, attrs.sender_pn);
+                this.rememberLidPhone(wabaId, attrs.participant, attrs.participant_pn);
+            });
+
+            // A stranger shared their number in the chat.
+            sock.ev.on('chats.phoneNumberShare', ({ lid, jid } = {}) => {
+                this.learnLidPhone(userId, wabaId, lid, jid);
+            });
 
             sock.ev.on('creds.update', saveCreds);
 
@@ -321,10 +382,12 @@ export default class BaileysProvider extends BaseProvider {
 
             sock.ev.on('contacts.upsert', (contacts) => {
                 console.log('[Baileys DEBUG] contacts.upsert:', JSON.stringify(contacts));
+                for (const c of contacts || []) this.learnLidPhone(userId, wabaId, c?.lid, c?.id);
             });
 
             sock.ev.on('contacts.update', (updates) => {
                 console.log('[Baileys DEBUG] contacts.update:', JSON.stringify(updates));
+                for (const c of updates || []) this.learnLidPhone(userId, wabaId, c?.lid, c?.id);
             });
 
             sock.ev.on('chats.upsert', (chats) => {
@@ -481,8 +544,11 @@ export default class BaileysProvider extends BaseProvider {
                     resolvedPhone = resolvedPnJid.split('@')[0];
                 } else {
                     const phoneJid = msg.key.remoteJidAlt || msg.key.participant;
+                    const cachedPhone = this.getCachedPhoneForLid(wabaId, senderJid);
                     if (phoneJid && phoneJid.endsWith('@s.whatsapp.net')) {
                         resolvedPhone = phoneJid.split('@')[0];
+                    } else if (cachedPhone) {
+                        resolvedPhone = cachedPhone;
                     } else if (sock?.store?.contacts?.[senderJid]?.id) {
                         const storeId = sock.store.contacts[senderJid].id;
                         if (storeId && storeId.endsWith('@s.whatsapp.net')) {
@@ -526,10 +592,15 @@ export default class BaileysProvider extends BaseProvider {
             const workspaceId = wabaDoc?.workspace_id || null;
             const rawLid = isLid ? senderJid.split('@')[0] : null;
 
+            // Runs before the lookup, so the message lands on the one right contact.
+            if (rawLid && resolvedPhone) await this.linkLidToPhone(userId, wabaId, rawLid, resolvedPhone);
+
             const orConditions = [];
             if (rawLid) {
                 orConditions.push({ whatsapp_lid: rawLid });
                 orConditions.push({ 'metadata.whatsapp_lid': rawLid });
+                // Older contacts were saved with the LID as their phone number.
+                orConditions.push({ phone_number: rawLid });
             }
             if (resolvedPhone || !isLid) {
                 orConditions.push({ phone_number: senderNumber });
@@ -550,7 +621,7 @@ export default class BaileysProvider extends BaseProvider {
                 if (workspaceId) {
                     query.$and.push({ $or: [{ workspace_id: workspaceId }, { workspace_id: null }] });
                 }
-                contact = await Contact.findOne(query).sort({ workspace_id: -1 });
+                contact = pickBestContact(await Contact.find(query), { phone: resolvedPhone || (isLid ? null : senderNumber) });
             }
 
             const waUsername = msg.username || null;
@@ -578,7 +649,7 @@ export default class BaileysProvider extends BaseProvider {
                     contact.workspace_id = workspaceId;
                     needsSave = true;
                 }
-                if (msg.pushName && (!contact.name || contact.name === senderNumber || (rawLid && contact.name === rawLid))) {
+                if (msg.pushName && (!contact.name || contact.name === senderNumber || (rawLid && contact.name === rawLid) || isPlaceholderName(contact.name))) {
                     contact.name = msg.pushName;
                     needsSave = true;
                 }
@@ -631,6 +702,13 @@ export default class BaileysProvider extends BaseProvider {
             let fileUrl = null;
             if (['image', 'video', 'audio', 'document', 'sticker'].includes(messageType)) {
                 fileUrl = await this.downloadMedia(wabaId, unwrapped, messageType);
+            }
+
+            // The contact may have been joined with another while the media was downloading.
+            const mergedContact = rawLid ? await getMergedContact(contact._id) : null;
+            if (mergedContact) {
+                contact = mergedContact;
+                senderNumber = mergedContact.phone_number || senderNumber;
             }
 
             const messageDoc = await Message.create({
