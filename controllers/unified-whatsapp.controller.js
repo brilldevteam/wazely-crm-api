@@ -1748,8 +1748,17 @@ export const getContactProfile = async (req, res) => {
       ? getContactTitle(contact)
       : contact.name || contact.telegram_chat_id || contact.instagram_scoped_id || contact.facebook_page_scoped_id || "";
 
+    // QR only: the customer can be asked to share a number WhatsApp keeps hidden.
+    const isQrConnection = whatsappPhoneNumber?.waba_id?.provider === 'baileys';
+    const hiddenId = contact.whatsapp_lid || contact.metadata?.whatsapp_lid;
+    const phoneRequest = {
+      available: Boolean(isQrConnection && isWhatsAppContact && hiddenId && !getRealPhone(contact)),
+      requested_at: contact.metadata?.phone_requested_at || null
+    };
+
     const profilePayload = {
       success: true,
+      phone_request: phoneRequest,
       contact: {
         _id: contact._id.toString(),
         name: displayName,
@@ -1790,6 +1799,57 @@ export const getContactProfile = async (req, res) => {
   }
 };
 
+
+const PHONE_REQUEST_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Asks a QR (WhatsApp Web) customer whose number WhatsApp hides to share it.
+ * The customer sees WhatsApp's own "share phone number" prompt; nothing is
+ * learned unless they accept. Same rules as replying to the chat.
+ */
+export const requestContactPhoneNumber = async (req, res) => {
+  try {
+    const ownerId = req.user.owner_id;
+    const { contact_id: contactId, whatsapp_phone_number_id: phoneId } = req.body || {};
+    const contact = mongoose.Types.ObjectId.isValid(String(contactId))
+      ? await Contact.findOne({ _id: contactId, $or: [{ user_id: ownerId }, { created_by: ownerId }], deleted_at: null })
+      : null;
+    if (!contact) return res.status(404).json({ success: false, error: 'Contact not found' });
+
+    const phone = await getWorkspacePhoneNumber(ownerId, phoneId);
+    if (phone?.waba_id?.provider !== 'baileys') {
+      return res.status(400).json({ success: false, error: 'Asking for a number works only on QR connections.' });
+    }
+    if (getRealPhone(contact)) {
+      return res.status(409).json({ success: false, error: 'This customer\'s number is already known.' });
+    }
+    const lid = String(contact.whatsapp_lid || contact.metadata?.whatsapp_lid || '');
+    if (!/^\d+$/.test(lid)) {
+      return res.status(400).json({ success: false, error: 'This chat has no WhatsApp ID to send the request to.' });
+    }
+    if (req.user.role === 'agent' && !(await getAgentConversationReplyPhone({ user: req.user, ownerId, contact, whatsappPhoneNumberId: phoneId }))) {
+      return res.status(403).json({ success: false, error: 'You can only ask for the number in conversations you can reply to.' });
+    }
+
+    const requestedAt = contact.metadata?.phone_requested_at ? new Date(contact.metadata.phone_requested_at) : null;
+    if (requestedAt && Date.now() - requestedAt.getTime() < PHONE_REQUEST_COOLDOWN_MS) {
+      return res.status(429).json({ success: false, error: 'The number was already requested in the last 24 hours.', requested_at: requestedAt });
+    }
+
+    const provider = await unifiedWhatsAppService.getProviderInstance(PROVIDER_TYPES.BAILEY);
+    await provider.requestPhoneNumber(phone.waba_id, lid);
+
+    const now = new Date();
+    await Contact.updateOne(
+      { _id: contact._id },
+      { $set: contact.metadata ? { 'metadata.phone_requested_at': now, 'metadata.phone_requested_by': req.user.id } : { metadata: { phone_requested_at: now, phone_requested_by: req.user.id } } }
+    );
+    return res.json({ success: true, requested_at: now });
+  } catch (error) {
+    console.error('Error requesting phone number:', error.message);
+    return res.status(500).json({ success: false, error: error.message || 'Could not send the request' });
+  }
+};
 
 const groupMediaByWeeks = (messages) => {
   const media = {
@@ -5406,6 +5466,7 @@ export const sendOrderMessage = async (req, res) => {
 };
 
 export default {
+  requestContactPhoneNumber,
   sendMessage,
   sendProductMessage,
   sendOrderMessage,

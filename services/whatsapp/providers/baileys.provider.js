@@ -128,11 +128,24 @@ export default class BaileysProvider extends BaseProvider {
     }
 
     // Learn a LID -> phone pair and, when it is new, fix the stored chat.
-    learnLidPhone(userId, wabaId, lidJid, phoneJid) {
-        if (this.rememberLidPhone(wabaId, lidJid, phoneJid)) {
-            const lid = lidJid.split('@')[0].split(':')[0];
-            void this.linkLidToPhone(userId, wabaId, lid, this.getCachedPhoneForLid(wabaId, lidJid));
+    async learnLidPhone(userId, wabaId, lidJid, phoneJid) {
+        if (!this.rememberLidPhone(wabaId, lidJid, phoneJid)) return null;
+        const lid = lidJid.split('@')[0].split(':')[0];
+        const contactId = await this.linkLidToPhone(userId, wabaId, lid, this.getCachedPhoneForLid(wabaId, lidJid));
+        // The number arrived without a message (shared, or from the phone's contacts): refresh open screens.
+        if (contactId && this.io) {
+            this.io.emit('whatsapp:contact_updated', { user_id: String(userId), contact_id: String(contactId) });
         }
+        return contactId;
+    }
+
+    // Shows the customer WhatsApp's "share your phone number" prompt.
+    // If they accept, WhatsApp sends chats.phoneNumberShare and the number is saved.
+    async requestPhoneNumber(connection, lid) {
+        const wabaId = String(connection._id || connection.id);
+        const sock = this.sockets.get(wabaId);
+        if (!sock?.user) throw new Error('WhatsApp is not connected. Scan the QR code again and retry.');
+        return sock.sendMessage(`${lid}@lid`, { requestPhoneNumber: true });
     }
 
     getRetryMessageKey(wabaId, key) {
@@ -258,7 +271,7 @@ export default class BaileysProvider extends BaseProvider {
 
             // A stranger shared their number in the chat.
             sock.ev.on('chats.phoneNumberShare', ({ lid, jid } = {}) => {
-                this.learnLidPhone(userId, wabaId, lid, jid);
+                void this.learnLidPhone(userId, wabaId, lid, jid);
             });
 
             sock.ev.on('creds.update', saveCreds);
@@ -382,12 +395,12 @@ export default class BaileysProvider extends BaseProvider {
 
             sock.ev.on('contacts.upsert', (contacts) => {
                 console.log('[Baileys DEBUG] contacts.upsert:', JSON.stringify(contacts));
-                for (const c of contacts || []) this.learnLidPhone(userId, wabaId, c?.lid, c?.id);
+                for (const c of contacts || []) void this.learnLidPhone(userId, wabaId, c?.lid, c?.id);
             });
 
             sock.ev.on('contacts.update', (updates) => {
                 console.log('[Baileys DEBUG] contacts.update:', JSON.stringify(updates));
-                for (const c of updates || []) this.learnLidPhone(userId, wabaId, c?.lid, c?.id);
+                for (const c of updates || []) void this.learnLidPhone(userId, wabaId, c?.lid, c?.id);
             });
 
             sock.ev.on('chats.upsert', (chats) => {

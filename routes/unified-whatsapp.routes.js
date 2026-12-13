@@ -45,5 +45,6 @@ router.get('/phone-numbers', checkPermission('view.unified_whatsapp'), unifiedWh
 router.put('/phone-numbers/:phoneNumberId/set-primary', checkPermission('update.unified_whatsapp'), unifiedWhatsAppController.setPrimaryPhoneNumber);
 router.get('/:wabaId/phone-numbers', unifiedWhatsAppController.getWabaPhoneNumbers);
 router.post('/embedded-signup/connection', checkPermission('create.unified_whatsapp'), unifiedWhatsAppController.getEmbbededSignupConnection);
+router.post('/request-phone-number', checkPermission('manage.conversations'), unifiedWhatsAppController.requestContactPhoneNumber);
 router.get('/contact-profile', checkPermission('view.unified_whatsapp'), unifiedWhatsAppController.getContactProfile);
 export default router;

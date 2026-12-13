@@ -1,5 +1,11 @@
 # Changelog
 
+## Ask a QR customer for their number - 2026-12-13
+
+- Add `POST /whatsapp/request-phone-number` to send WhatsApp's "share your phone number" prompt to a QR (WhatsApp Web) customer whose number is hidden. The owner, the assigned agent and agents allowed to reply to all open conversations can use it, once per customer every 24 hours.
+- Return `phone_request` with the contact profile so the app knows when the request is possible and when it was last sent.
+- When the customer shares their number, save it on the contact, join any duplicate contact and tell open screens to refresh with `whatsapp:contact_updated`.
+
 ## Customer numbers and segments in chat - 2026-12-12
 
 - Show a stranger's real phone number in QR (WhatsApp Web) chats when WhatsApp shares it, and replace the temporary "WA User" name with the number in the chat list, messages and contact profile once it is learned.
